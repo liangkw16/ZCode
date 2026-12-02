@@ -341,3 +341,121 @@ MR !2636 合入后 bug scanner 报出两项，均成立，本轮修正：
 
 - `pnpm typecheck`：通过。`oxlint` 改动文件：0 errors；仅格式化新增行（含上一轮遗留的 `notify-feishu.mjs` 长调用行）。
 - `vitest`：`autoUpdaterReadyState`、`desktopProductIdentity`、`ciNodeVersionConfig`、`desktopCommandHandlers`、`desktopApplicationMenu`、`desktopMainIpcPlatform`、`notifyFeishuScript`、`publishReleaseScript`、`notarizeMacosScript`、`runtime-asset-scripts`、`uploadOssScript`、`macosReleaseAppDoctor`、`viteRendererConfig`、`tsupChunkIsolation`、`electronBuilderLinuxPackageTargets` 15 文件 263 用例通过。
+
+## 追记 2026-10-20：KCode 自用并排安装档（`ZCODE_KCODE_IDENTITY`）
+
+### 需求
+
+个人 fork（kcode 分支）需要一个可与正式 `ZCode` 同机共存、互不冲突的自用安装包，不做分发、不做全局改名。要求源码改动尽可能少，因此完全复用 Preview 已验证的身份隔离机制，只新增一个构建档。
+
+### 决策
+
+| 项 | 决定 | 说明 |
+| --- | --- | --- |
+| 新增变量 | `ZCODE_KCODE_IDENTITY=1`（与 Preview 开关同套严格 `1`/`0` 语义，其它拼写构建期失败） | 构建期开关，只控制身份；优先级高于 `ZCODE_PREVIEW_IDENTITY` |
+| 身份 | flavor `kcode`：appId `dev.zcode.app.kcode`、productName `KCode`、Linux `kcode`、Helper variant `kcode` | 与 Preview 同构的隔离档；electron-builder / tsup / vite 全部经 `resolveDesktopProductIdentity` 自动消费 |
+| Electron 运行数据 | `runtimeApplicationName = "KCode"` → 独立 `userData` 与单实例锁 | 与正式版/Preview 可同时运行 |
+| 业务数据 | ~~继续共享 `${ZCODE_HOME:-$HOME/.zcode}`~~ 已被 ZKCODE-007 取代：全局数据落 `~/.kcode` 镜像根 | 最初的并排安装方案共享业务数据（凭据共享 = 免登录）；随后按 `kcode-full-isolation` 设计改为完全独立，见下文「数据层镜像隔离」一节与 `docs/superpowers/specs/2026-10-20-kcode-full-isolation-design.md` |
+| 更新 | 非 production flavor → updater / 强更 / 更新入口全关（既有门控） | 自用包由重新构建替换，不走 stable feed |
+| 业务语义 | Dynamic Workflow 等灰度跟随 production 分支（不借用 Preview 的强制 `alwaysOn`） | KCode 只隔离身份与数据根，不改变功能行为 |
+| Deep link | 继续共用 `zcode://`（与 Preview 相同的 accepted limitation） | 凭据不再共享；登录发起时由 kcode 重新接管 handler（`ensureDeepLinkHandlerForLogin`），见 ZKCODE-007 |
+| CI / 发布 | 不新增 CI 入口；本地 `ZCODE_ENV=production ZCODE_KCODE_IDENTITY=1` 构建 | 自用不分发，tag/release 流水线不识别该开关即可 |
+
+### 改动位置
+
+| 位置 | 改动 |
+| --- | --- |
+| `packages/desktop/scripts/desktop-product-identity.mjs` | `KCODE_IDENTITY` 身份记录、`ZCODE_KCODE_IDENTITY` 开关（严格 1/0）、flavor 推导最高优先级、Windows AUMID 映射 |
+| `packages/shared/src/env.ts` | `ZCodeProductFlavor` 联合类型与 `normalizeZCodeProductFlavor` 接受 `"kcode"` |
+| `packages/desktop/src/main/desktopRuntimeEnv.ts` | `isKcodePackagedRuntime`；`runtimeApplicationName` kcode 分支；Helper variant 注入扩展到 kcode |
+| electron-builder / tsup / vite 配置 | 零改动（identity 全部自动消费） |
+
+### 新增用例
+
+| Case ID | Setup | Assertion | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| ZKCODE-001 | `ZCODE_ENV=production ZCODE_KCODE_IDENTITY=1` | identity 解析为 kcode；优先级高于 Preview 开关；普通构建不受影响 | `desktopProductIdentity.test.ts` | verified |
+| ZKCODE-002 | `ZCODE_KCODE_IDENTITY` 取 `true/yes/on/2` 等 | 构建期抛 `expected 1 or 0` | `desktopProductIdentity.test.ts` | verified |
+| ZKCODE-003 | 编译期 `__ZCODE_PRODUCT_FLAVOR__=kcode` + 打包态 | 应用名 `KCode`、userData/session 独立、Helper variant `kcode`、Dynamic Workflow 继承值被删（非 alwaysOn） | `desktopRuntimeEnv.test.ts` | verified |
+| ZKCODE-004 | shared 层注入 kcode define | `ZCODE_PRODUCT_FLAVOR === "kcode"`，normalize 大小写不敏感 | `shared/test/env.test.ts` | verified |
+| ZKCODE-005 | tsup defines 白名单 | `__ZCODE_PRODUCT_FLAVOR__` 允许 `"kcode"` | `tsupChunkIsolation.test.ts` | verified |
+| ZKCODE-006 | 真实 `ZCODE_ENV=production ZCODE_KCODE_IDENTITY=1` 构建 | 产物 `KCode.app`，Info.plist bundle id `dev.zcode.app.kcode`，与正式版并排安装可同时运行 | manual build smoke | verified（本机 macOS） |
+
+### 本机构建要点（ZKCODE-006 实测记录）
+
+- 依赖收集器：仓库根同时存在 `pnpm-lock.yaml` 与 `package-lock.json`，electron-builder 锁文件探测歧义后回落环境探测。直接 `node cli.js` 调用会被识别为 npm collector，在 pnpm hoisted 布局下解析不到依赖树（node-pty 等进不了 asar，afterPack 重打包断言失败）。本地打包必须带 `npm_config_user_agent=pnpm/<version>`（或经 `pnpm exec` 调用）走 pnpm collector。
+- 版本号：electron-builder 在应用 `extraMetadata.version` 前校验 `packages/desktop/package.json` 的 `version`，缺失直接失败；本分支补了该字段。它只是通过校验的占位值（写入时根版本是 `3.16.1`），产物版本以 `extraMetadata.version`（取自根 `package.json`）为准，不需要随根版本手工同步——KCode-3.18.2 的产物即来自这条路径。
+- DMG：`electronDownload.mirror` 默认 npmmirror，其 CDN 缺少 `dmgbuild-bundle-arm64` 二进制（404），本地构建用 `--mac zip` 产出 zip 后解压安装，效果等同。
+
+## 追记 2026-10-20（二）：KCode 数据层镜像隔离（完全独立）
+
+### 落地内容
+
+详见 `docs/superpowers/specs/2026-10-20-kcode-full-isolation-design.md` 与实施计划。kcode flavor 的全部全局数据（设置/远控身份/凭据/会话/插件/skills/agent db/storage 根）落 `~/.kcode` 镜像根；默认构建（production/preview）路径仍为 `~/.zcode`，上游零变化。真实 HOME 不动（Bash/git/ssh 照旧）。工作区相对 `.zcode`（项目级配置）保持共享语义。
+
+### 本机验收（ZKCODE-007）
+
+- `ZCODE_ENV=production ZCODE_KCODE_IDENTITY=1` 构建安装后：`~/.kcode/{v2,cli,workspace,backup,plugin-workspace}` 全套生成；KCode 运行时写入（tasks-index.sqlite、agent 日志、logs）全部落 `~/.kcode`；`~/.zcode` 同期新写经 session id 归属甄别均为 ZCode 自身。
+- 远控身份随 `~/.kcode/v2/setting.json` 隔离（双端同开远控不再互踢）；登录发起时 kcode 重新接管 `zcode://` handler（`ensureDeepLinkHandlerForLogin`）。
+- 手动待验：A2 KCode 独立登录、A3 双端远控同时在线、A4 KCode 内 Bash `echo $HOME`/git/ssh、A6 ZCode 回归。
+
+## 追记 2026-10-20（三）：KCode 专属应用图标
+
+### 背景与决策
+
+KCode 与 ZCode 并排安装后共用同一个黑底白 "Z" 图标，Dock/启动台无法区分。决策：kcode flavor 换用专属图标——与 ZCode 同族（圆角方 + 白色前倾粗几何字）但底色改为靛蓝渐变（`#6E56F8 → #4338CA`，上→下）、字母为 "K"（前倾 12°，对角笔画厚 106、字干 120，光学均衡）。production/preview 继续用默认 `build/icon.icns`/`build/icon.png`，上游构建产物零变化。
+
+### 资产与接线（单一事实源）
+
+- 资产：`packages/desktop/build/kcode/{icon.svg, icon.png, icon.icns}`。`icon.svg` 是源（几何坐标即最终值），PNG/icns 由 `rsvg-convert`（各尺寸）+ `iconutil -c icns` 派生，不在仓库保留派生脚本。
+- 接线：`desktop-product-identity.mjs` 身份表新增 `macIconPath`/`resourceIconPath` 字段（kcode → `build/kcode/*`，其余 → `build/*`）；`electron-builder.config.js` 的 `mac.icon` 与 extraResources `icon.png` 均按身份取用。
+- 覆盖范围：macOS `.app` 图标（`mac.icon`）与随包 `resources/icon.png`（About/托盘/CUA 权限浮窗等主进程读取处）。Windows/Linux 专属资产（`icon_windows.png`、tray ico、hicolor 目录、安装器图标）KCode 暂不构建，维持共用。
+
+### 验收（ZKCODE-008）
+
+| # | 场景 | 预期 | 验证 |
+| --- | --- | --- | --- |
+| ZKCODE-008-1 | 身份表图标断言 | kcode 指向 `build/kcode/*` 且文件存在；production/preview 保持默认并相等 | `desktopProductIdentity.test.ts`（新增专项用例） |
+| ZKCODE-008-2 | kcode 构建 | `.app/Contents/Resources/` 内 icns 字节 ≠ `build/icon.icns`；`resources/icon.png` 为靛蓝 K；Info.plist icon 生效 | manual build smoke |
+| ZKCODE-008-3 | 默认构建回归 | `mac.icon` 显式指回 `build/icon.icns`，与 electron-builder 默认解析一致，产物无变化 | config 审查（未重打全量包） |
+
+## 追记 2026-12-02：KCode CLI 命令行档（`kcode` 命令）
+
+### 需求
+
+命令行里直接用 KCode：把 `apps/zcode-cli` 以 KCode 身份构建并安装为 `kcode` 命令，数据只写 `~/.kcode`，与桌面端 KCode 同一身份同一后端。这是「不做全局改名」档的延伸——桌面端已并排隔离，命令行档补上终端入口。
+
+### 决策
+
+| 项 | 决定 | 说明 |
+| --- | --- | --- |
+| 形态 | SEA 单文件可执行（复用 `build:sea:prepare` + `@zcode/cli sea` 链） | 自包含 Node、TUI、官方插件、bundled skills、运行时工具（bfs/rg/ugrep）、Playwright 资产与 provider 配置，不依赖仓库检出与系统 Node。备选否决：复用 KCode.app 内置 `Resources/glm/zcode.cjs`（不带 TUI/koffi/keyring 依赖，只能非交互）、Node bundle（依赖工作区 node_modules） |
+| 身份 | `ZCODE_KCODE_IDENTITY=1` 经 `resolveDesktopDataDirSegment` 推导 `ZCODE_DATA_DIR_SEGMENT=.kcode`，esbuild define 编译期折叠 | 与桌面端同一条身份链（单一事实源）；构建后对产物扫描折叠常量并断言全部为 `.kcode`——手工拼命令漏带身份变量会产出读 `~/.zcode` 的 `kcode`，脚本让「构建成功」等价于「身份正确」 |
+| 后端 | `ZCODE_ENV=production` 固定 | 与已装 KCode 桌面端同一份内置 provider 配置；ambient 缺省会回落 test，做出的 CLI 连不上自用后端且要到首次请求才暴露 |
+| 构建入口 | `pnpm build:kcode-cli`（`scripts/build-kcode-cli.mjs`，可选 `--install`） | SEA 用 `--node-binary <宿主目标>=<当前 node>` 复用本机 node，不下载 release；宿主目标自带 `--version` 冒烟（SEA 链既有行为） |
+| 安装位置 | `~/.local/bin/kcode` | 交互 shell PATH 命中，不动系统目录；已存在且内容不同时拒绝覆盖，`--force` 显式覆盖且旧文件先备份；拷贝经临时文件 + rename 原子替换 |
+| 产物 | `apps/zcode-cli/packages/cli/dist/zcode-<host-target>`（darwin-arm64 约 269MB） | macOS 注入前去签名、注入后 ad-hoc 重签（SEA 链既有行为） |
+
+### 改动位置
+
+| 位置 | 改动 |
+| --- | --- |
+| `scripts/build-kcode-cli.mjs` | 新增：固定身份/后端环境、复用 SEA 构建链、产物折叠常量断言、可选 `--install` / `--force` / `--install-dir` |
+| 根 `package.json` | 新增 `build:kcode-cli` 脚本 |
+| `scripts/test/build-kcode-cli.test.mjs` | 工程回归（登记入 `scripts/engineering-test-files.json`） |
+| `docs/superpowers/specs/2026-10-20-kcode-full-isolation-design.md` | §4.3 补命令行档条目 |
+
+### 验收（ZKCODE-009）
+
+| Case ID | Setup | Assertion | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| ZKCODE-009-1 | 纯函数输入 | 构建环境固定（ambient `ZCODE_ENV`/`ZCODE_PREVIEW_IDENTITY`/`ZCODE_KCODE_IDENTITY` 无效值不能改变结果）；折叠常量扫描（`.zcode` 或扫描点缺失即抛）；安装决策（内容不同未加 `--force` 拒绝） | `scripts/test/build-kcode-cli.test.mjs` | verified |
+| ZKCODE-009-2 | 真实 `pnpm build:kcode-cli` | 产物内嵌折叠常量全部 `.kcode`（实测 2 处）；`kcode --version` / `doctor --json`（`sea: true`）；运行只写 `~/.kcode`，`~/.zcode` 零污染 | manual build smoke | verified（本机 macOS） |
+| ZKCODE-009-3 | 安装后使用 | `kcode` 进 TUI 首屏完整渲染、双 Ctrl+C 干净退出；`kcode -p "<提示>"` 真实模型非交互返回；安装副本与当次产物 sha256 一致 | manual | verified（本机 macOS） |
+
+### 使用要点（ZKCODE-009 实测记录）
+
+- 构建：仓库根 `pnpm build:kcode-cli`；装到 PATH： `pnpm build:kcode-cli -- --install`（pnpm 透传 `--` 后的参数）。本机构建经 `mise exec -- pnpm …` 执行（仓库 Node 版本约定）。
+- 使用：`kcode` 打开全屏 TUI（Ctrl+C 按两次退出）；`kcode -p "<提示>"` 单次非交互；子命令 `doctor` / `skills` / `plugins` / `login` 等与 zcode CLI 一致。
+- **构建非字节级可复现**：同一提交连续两次构建，esbuild 对 `node_modules` 里多份重复依赖（`@jimp/plugin-*` 各自嵌套的 zod）的模块输出顺序会变化（实测首差异即两份 zod 副本顺序互换），bundle 与 SEA 产物 sha256 随之不同（实测两次产物同为 269,239,040 字节、内容不同）。这是 SEA 链的既有特性，不是本档引入；身份正确性不依赖 sha，由构建后折叠常量断言保证。
+- 版本升级：重新构建后 `--install`——内容一致时（同一份产物重复安装）脚本报告 up-to-date 直接跳过；命中「内容不同」时默认拒绝（防误覆盖的护栏），确认升级用 `--install --force`，旧文件自动备份为 `kcode.bak.<时间戳>`（实测通过）。

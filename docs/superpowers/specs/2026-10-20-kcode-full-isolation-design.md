@@ -77,6 +77,7 @@ digraph {
 - **保持不动**：`join(workingDirectory, ".zcode", ...)` 全部（plugins.ts 工作区配置、subagents 项目级、workflows 项目级、agent-memory、office-runtime 工作区导入目录等）。
 - `credential-cipher` fallback key 含 `homedir()`：镜像布局不改变 `homedir()`，两 app 派生相同 key；隔离由凭据文件分属两个根实现，key 相同反而支持一次性手动拷贝凭据播种（勘误：原文「互不可解密」判断有误）。
 - agent bundle 构建链注入同一 segment。
+- 独立命令行档（`kcode` 命令，2026-12-02 追记）：`scripts/build-kcode-cli.mjs` 把 CLI 以同一 segment 构建为 SEA 单文件并安装到 `~/.local/bin/kcode`，segment 同样取自 `resolveDesktopDataDirSegment`，产物上断言折叠常量；构建与验收见 `docs/desktop/zcode-preview-packaging.md` 追记 2026-12-02（ZKCODE-009）。
 
 ### 4.4 构建与打包
 

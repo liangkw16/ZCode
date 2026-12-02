@@ -189,5 +189,6 @@
   "scripts/check-document-libreoffice.test.ts",
   "scripts/check-document-python.test.ts",
   "scripts/preinstalled-tools/catalog.test.ts",
-  "scripts/test/audit-conversation-session-json-out.test.mjs"
+  "scripts/test/audit-conversation-session-json-out.test.mjs",
+  "scripts/test/build-kcode-cli.test.mjs"
 ]
